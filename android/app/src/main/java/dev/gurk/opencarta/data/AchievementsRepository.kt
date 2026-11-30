@@ -58,16 +58,37 @@ class AchievementsRepository(
         0
     }
     private var lastObservedMonthly: Int = prefs.getInt("last_monthly_dabs", 0)
-    private var lastRemSec: Int = 0
     private var curveMasterUnlocked: Boolean = prefs.getBoolean("ach_curve_master", false)
     private var glowUpUnlocked: Boolean = prefs.getBoolean("ach_glow_up", false)
     private val unlockedIds: MutableSet<String> =
         (prefs.getStringSet("unlocked_ids", emptySet()) ?: emptySet()).toMutableSet()
 
+    private var prevHistoryCount: Int = historyRepo.history.value.sessions.size
+
     init {
         recompute()
         scope.launch {
-            historyRepo.history.collect {
+            historyRepo.history.collect { h ->
+                val curSize = h.sessions.size
+                if (curSize > prevHistoryCount) {
+                    val latest = h.sessions.lastOrNull()
+                    if (latest != null && latest.source == "Live" && latest.date == LocalDate.now().toString()) {
+                        recordTodayActivity()
+                        if (LocalDate.now() != LocalDate.now(ZoneOffset.UTC)) {
+                            val todayKey = LocalDate.now().toString()
+                            if (lastDailyDate != todayKey) {
+                                lastDailyDate = todayKey
+                                lastObservedDaily = 0
+                            }
+                            lastObservedDaily += 1
+                            prefs.edit()
+                                .putString("last_daily_date", todayKey)
+                                .putInt("last_daily_dabs", lastObservedDaily)
+                                .apply()
+                        }
+                    }
+                }
+                prevHistoryCount = curSize
                 recompute()
             }
         }
@@ -124,27 +145,6 @@ class AchievementsRepository(
                         .apply()
                     recompute()
                 }
-            }
-        }
-        scope.launch {
-            bleManager.telemetryTicks.collect { tick ->
-                if (lastRemSec > 0 && tick.remainingSec == 0) {
-                    recordTodayActivity()
-                    if (LocalDate.now() != LocalDate.now(ZoneOffset.UTC)) {
-                        val todayKey = LocalDate.now().toString()
-                        if (lastDailyDate != todayKey) {
-                            lastDailyDate = todayKey
-                            lastObservedDaily = 0
-                        }
-                        lastObservedDaily += 1
-                        prefs.edit()
-                            .putString("last_daily_date", todayKey)
-                            .putInt("last_daily_dabs", lastObservedDaily)
-                            .apply()
-                    }
-                    recompute()
-                }
-                lastRemSec = tick.remainingSec
             }
         }
     }

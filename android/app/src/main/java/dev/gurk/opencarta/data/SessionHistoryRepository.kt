@@ -120,6 +120,8 @@ class SessionHistoryRepository(
     private var sessionStartTime = ""
     private var sessionStartBattery = -1
     private var sessionMinRemSec = Int.MAX_VALUE
+    private var sessionMaxRemSec = 0
+    private var sessionReachedTemp = false
 
     init {
         scope.launch {
@@ -130,10 +132,18 @@ class SessionHistoryRepository(
                         sessionStartTime = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
                         sessionStartBattery = bleManager.state.value.batteryPercent
                         sessionMinRemSec = tick.remainingSec
+                        sessionMaxRemSec = tick.remainingSec
+                        sessionReachedTemp = false
                     } else {
                         sessionMinRemSec = minOf(sessionMinRemSec, tick.remainingSec)
+                        sessionMaxRemSec = maxOf(sessionMaxRemSec, tick.remainingSec)
                     }
-                    lastCapturedTemp = tick.waxTemp
+                    val target = tick.waxTemp
+                    val tolerance = if (tick.unitByte == 0x11) 10 else 5
+                    if (tick.currentTemp >= target - tolerance || (sessionMaxRemSec - sessionMinRemSec) >= 5) {
+                        sessionReachedTemp = true
+                    }
+                    lastCapturedTemp = target
                     lastCapturedTimer = bleManager.state.value.waxTimerSec
                     lastCapturedUnit = tick.unitByte
                 }
@@ -143,30 +153,30 @@ class SessionHistoryRepository(
                     val nowTime = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
                     val unitStr = if (lastCapturedUnit == 0x11) "°F" else "°C"
                     val naturalFinish = sessionMinRemSec <= 2
-                    val actualElapsed = if (sessionStartMs > 0L) {
-                        ((nowMs - sessionStartMs) / 1000L).toInt().coerceAtLeast(1)
-                    } else {
-                        lastCapturedTimer
-                    }
-                    addSession(
-                        DabSessionEntry(
-                            id = "live_$nowMs",
-                            date = today,
-                            time = nowTime,
-                            temp = lastCapturedTemp,
-                            unitSymbol = unitStr,
-                            durationSec = if (naturalFinish) lastCapturedTimer else actualElapsed,
-                            source = "Live",
-                            startTime = sessionStartTime.ifEmpty { nowTime },
-                            timestampMs = if (sessionStartMs > 0L) sessionStartMs else nowMs,
-                            startBattery = sessionStartBattery,
-                            completedNaturally = naturalFinish
+                    val activeCountdownSec = (sessionMaxRemSec - sessionMinRemSec).coerceAtLeast(1)
+                    if (naturalFinish || sessionReachedTemp) {
+                        addSession(
+                            DabSessionEntry(
+                                id = "live_$nowMs",
+                                date = today,
+                                time = nowTime,
+                                temp = lastCapturedTemp,
+                                unitSymbol = unitStr,
+                                durationSec = if (naturalFinish) maxOf(lastCapturedTimer, sessionMaxRemSec) else activeCountdownSec,
+                                source = "Live",
+                                startTime = sessionStartTime.ifEmpty { nowTime },
+                                timestampMs = if (sessionStartMs > 0L) sessionStartMs else nowMs,
+                                startBattery = sessionStartBattery,
+                                completedNaturally = naturalFinish
+                            )
                         )
-                    )
+                    }
                     sessionStartMs = 0L
                     sessionStartTime = ""
                     sessionStartBattery = -1
                     sessionMinRemSec = Int.MAX_VALUE
+                    sessionMaxRemSec = 0
+                    sessionReachedTemp = false
                 }
                 lastRemSec = tick.remainingSec
             }

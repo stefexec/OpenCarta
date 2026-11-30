@@ -53,7 +53,8 @@ data class CurveRunnerState(
     val durationSec: Int = 55,
     val elapsedSec: Int = 0,
     val lastSentTemp: Int? = null,
-    val liveTrace: List<TracePoint> = emptyList()
+    val liveTrace: List<TracePoint> = emptyList(),
+    val sawDeviceSession: Boolean = false
 )
 
 class CurveRepository(
@@ -379,9 +380,8 @@ class CurveRepository(
     private fun onTelemetryTick(curTemp: Int, remSec: Int, fahrenheit: Boolean) {
         val runner = _runnerState.value
         if (runner.running) {
-            if (remSec == 0 && runner.phase == CurvePhase.ACTIVE) {
-                _runnerState.update { it.copy(running = false, phase = CurvePhase.IDLE) }
-                bleManager.sendCcCommand(actionByte = 0xAF, targetPresetSlot = 0x00)
+            if (remSec == 0 && (runner.phase == CurvePhase.ACTIVE || runner.sawDeviceSession)) {
+                _runnerState.update { it.copy(running = false, phase = CurvePhase.IDLE, sawDeviceSession = false) }
                 return
             }
             if (remSec > 0) {
@@ -404,7 +404,8 @@ class CurveRepository(
                     phase = phase,
                     elapsedSec = elapsed,
                     lastSentTemp = sentTemp,
-                    liveTrace = trace
+                    liveTrace = trace,
+                    sawDeviceSession = true
                 )
             }
         } else if (remSec > 0) {

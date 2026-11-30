@@ -173,7 +173,7 @@ Used to adjust target temperatures/timers, save them to a preset slot, start a h
 
 ### 3.4b Save Concentrate Preset Table to Flash (`0x66`, 19 bytes)
 
-Persists all 5 concentrate preset slots (`1..5`) into the Carta's flash memory (whereas `0xcc` alone only updates the live heating register). The Carta automatically converts and stores the complementary unit table (`0x22` ↔ `0x33`).
+Persists all 5 concentrate preset slots (`1..5`) into the Carta's flash memory (whereas `0xcc` is only for live manual scrubbing `slot = 0` and session start/stop `0xa5`/`0xaf` — the official app sends **only** `0x66` when editing presets, never `0xcc` right after it). The Carta automatically converts and stores the complementary unit table (`0x22` ↔ `0x33`).
 
 ```text
 66 13 [T1_hi T1_lo S1] [T2_hi T2_lo S2] [T3_hi T3_lo S3] [T4_hi T4_lo S4] [T5_hi T5_lo S5] [Unit] 66
@@ -256,7 +256,7 @@ When reconnecting after a session, the app fetches and clears any un-synced sess
 | `2` | `0x40`, `0x00` | **Device Status / Atomizer Flags:** Bit 6 (`0x40`) = Atomizer attached (`0x00` = No atomizer attached) |
 | `3` | `0x22`, `0x11` | **Active Temperature Unit:** `0x22` = **°C**, `0x11` = **°F** |
 | `4` | `0x00`..`0x03`, `0x11` | **Active Heating Preset** (`0x01`–`0x05` = Preset 1–5, `0x00` = manual/unsaved, `0x11` = initial standby) |
-| `5` | `0x00`..`0x37` | **Remaining Session Time (seconds)** (`0x00` when idle; holds `0x37` = 55s during pre-heat, then counts down `54`..`0` once target temp is reached) |
+| `5` | `0x00`..`0x37` | **Remaining Session Time (seconds)** (`0x00` when idle; holds preset timer during pre-heat, counts down once target temp is reached; **physical double-press during session adds `+10s` Sesh Boost** e.g. `0x2d` 45s → `0x37` 55s while `Byte 15` stays `0x2d`; **physical single-press abort** drops immediately to `0x00` without incrementing `0xaa` dab counters) |
 | `6..7` | `0x000e`..`0x00e7` (°C)<br>`0x005d` (°F) | **Current Atomizer Temperature** (in active unit: °C when `Byte 3 == 0x22`, °F when `Byte 3 == 0x11`) |
 | `8..9` | `0x00a5` (165°C)<br>`0x0149` (329°F) | **Dry Herb Target Temperature** (in active unit) |
 | `10..11` | `0x00e1`..`0x00eb` (°C)<br>`0x01be` (446°F) | **Concentrate Target Temperature** (in active unit) |

@@ -227,6 +227,7 @@ private fun OpenCartaRoot(
                             )
                         }
                         homeSubScreen == HomeSubScreen.LED_EDITOR -> {
+                            androidx.activity.compose.BackHandler { homeSubScreen = HomeSubScreen.MAIN }
                             LedEditorScreen(
                                 state = state,
                                 onBack = { homeSubScreen = HomeSubScreen.MAIN },
@@ -240,15 +241,8 @@ private fun OpenCartaRoot(
                                 state = state,
                                 onBack = { homeSubScreen = HomeSubScreen.MAIN },
                                 onSelectHeatPreset = { slot -> bleManager.selectHeatPreset(slot) },
-                                onSavePreset = { slot, waxTemp, waxTime, herbTemp, herbTime ->
-                                    bleManager.sendCcCommand(
-                                        actionByte = 0x00,
-                                        targetPresetSlot = slot,
-                                        waxTemp = waxTemp,
-                                        waxTimerSec = waxTime,
-                                        herbTemp = herbTemp,
-                                        herbTimerSec = herbTime
-                                    )
+                                onSavePresets = { waxMap, herbMap, editedSlot ->
+                                    bleManager.saveHeatPresets(waxMap, herbMap, editedSlot)
                                 }
                             )
                         }

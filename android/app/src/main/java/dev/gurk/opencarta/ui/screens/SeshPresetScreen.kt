@@ -1,5 +1,6 @@
 package dev.gurk.opencarta.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,28 +32,55 @@ fun SeshPresetScreen(
     state: CartaState,
     onBack: () -> Unit,
     onSelectHeatPreset: (Int) -> Unit,
-    onSavePreset: (slot: Int, waxTemp: Int, waxTime: Int, herbTemp: Int, herbTime: Int) -> Unit
+    onSavePresets: (waxPresets: Map<Int, HeatPreset>, herbPresets: Map<Int, HeatPreset>, editedSlot: Int) -> Unit
 ) {
     var editingSlot by remember { mutableIntStateOf(state.activeHeatPreset.coerceIn(1, 5)) }
     var isHerbMode by remember { mutableStateOf(false) }
+    var isDirty by remember { mutableStateOf(false) }
 
     val waxTable = if (state.isFahrenheit) state.concentratePresetsF else state.concentratePresetsC
     val herbTable = if (state.isFahrenheit) state.herbPresetsF else state.herbPresetsC
 
-    val defaultWax = waxTable[editingSlot] ?: HeatPreset(if (state.isFahrenheit) 446 else 230, 55)
-    val defaultHerb = herbTable[editingSlot] ?: HeatPreset(state.herbTemp, state.herbTimerSec.coerceIn(30, 240))
+    val draftWax = remember(state.unitByte) {
+        mutableStateMapOf<Int, HeatPreset>().apply {
+            for (s in 1..5) {
+                put(s, waxTable[s] ?: HeatPreset(if (state.isFahrenheit) 446 else 230, 55))
+            }
+        }
+    }
+    val draftHerb = remember(state.unitByte) {
+        mutableStateMapOf<Int, HeatPreset>().apply {
+            for (s in 1..5) {
+                put(s, herbTable[s] ?: HeatPreset(state.herbTemp, state.herbTimerSec.coerceIn(30, 240)))
+            }
+        }
+    }
 
-    var waxTemp by remember(editingSlot, state.unitByte) { mutableIntStateOf(defaultWax.temp) }
-    var waxTime by remember(editingSlot) { mutableIntStateOf(defaultWax.timeSec.coerceIn(10, 120)) }
-    var herbTemp by remember(editingSlot, state.unitByte) { mutableIntStateOf(defaultHerb.temp) }
-    var herbTime by remember(editingSlot) { mutableIntStateOf(defaultHerb.timeSec.coerceIn(30, 240)) }
+    val curWax = draftWax[editingSlot] ?: HeatPreset(if (state.isFahrenheit) 446 else 230, 55)
+    val curHerb = draftHerb[editingSlot] ?: HeatPreset(state.herbTemp, state.herbTimerSec.coerceIn(30, 240))
 
-    val activeTemp = if (isHerbMode) herbTemp else waxTemp
-    val activeTime = if (isHerbMode) herbTime else waxTime
+    val activeTemp = if (isHerbMode) curHerb.temp else curWax.temp
+    val activeTime = if (isHerbMode) curHerb.timeSec else curWax.timeSec
     val minTemp = if (isHerbMode) (if (state.isFahrenheit) 212 else 100) else (if (state.isFahrenheit) 300 else 150)
     val maxTemp = if (isHerbMode) (if (state.isFahrenheit) 450 else 240) else (if (state.isFahrenheit) 650 else 340)
     val minTime = if (isHerbMode) 30 else 10
     val maxTime = if (isHerbMode) 240 else 120
+
+    fun commitPresets() {
+        onSavePresets(draftWax.toMap(), draftHerb.toMap(), editingSlot)
+        isDirty = false
+    }
+
+    fun handleExit() {
+        if (isDirty) {
+            commitPresets()
+        }
+        onBack()
+    }
+
+    BackHandler {
+        handleExit()
+    }
 
     Column(
         modifier = Modifier
@@ -74,7 +102,7 @@ fun SeshPresetScreen(
                         .size(38.dp)
                         .clip(CircleShape)
                         .background(CartaColors.SurfaceElevated)
-                        .clickable(onClick = onBack),
+                        .clickable(onClick = ::handleExit),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Back", tint = CartaColors.TextPrimary)
@@ -116,7 +144,7 @@ fun SeshPresetScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             for (slot in 1..5) {
-                val pTemp = (if (isHerbMode) herbTable[slot]?.temp else waxTable[slot]?.temp) ?: waxTemp
+                val pTemp = (if (isHerbMode) draftHerb[slot]?.temp else draftWax[slot]?.temp) ?: activeTemp
                 val selected = editingSlot == slot
                 Column(
                     modifier = Modifier
@@ -125,6 +153,7 @@ fun SeshPresetScreen(
                         .background(CartaColors.Surface)
                         .border(1.5.dp, if (selected) CartaColors.Mint else CartaColors.Border, RoundedCornerShape(12.dp))
                         .clickable {
+                            if (isDirty) commitPresets()
                             editingSlot = slot
                             onSelectHeatPreset(slot)
                         }
@@ -232,21 +261,32 @@ fun SeshPresetScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CircleStepButton("-") {
-                    if (isHerbMode) herbTemp = (herbTemp - 1).coerceIn(minTemp, maxTemp)
-                    else waxTemp = (waxTemp - 1).coerceIn(minTemp, maxTemp)
+                    if (isHerbMode) {
+                        draftHerb[editingSlot] = curHerb.copy(temp = (curHerb.temp - 1).coerceIn(minTemp, maxTemp))
+                    } else {
+                        draftWax[editingSlot] = curWax.copy(temp = (curWax.temp - 1).coerceIn(minTemp, maxTemp))
+                    }
+                    commitPresets()
                 }
                 Text("$activeTemp°", color = CartaColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 CircleStepButton("+") {
-                    if (isHerbMode) herbTemp = (herbTemp + 1).coerceIn(minTemp, maxTemp)
-                    else waxTemp = (waxTemp + 1).coerceIn(minTemp, maxTemp)
+                    if (isHerbMode) {
+                        draftHerb[editingSlot] = curHerb.copy(temp = (curHerb.temp + 1).coerceIn(minTemp, maxTemp))
+                    } else {
+                        draftWax[editingSlot] = curWax.copy(temp = (curWax.temp + 1).coerceIn(minTemp, maxTemp))
+                    }
+                    commitPresets()
                 }
             }
             CartaSleekSlider(
                 value = activeTemp.toFloat(),
                 onValueChange = {
                     val v = it.roundToInt()
-                    if (isHerbMode) herbTemp = v else waxTemp = v
+                    if (isHerbMode) draftHerb[editingSlot] = curHerb.copy(temp = v)
+                    else draftWax[editingSlot] = curWax.copy(temp = v)
+                    isDirty = true
                 },
+                onValueChangeFinished = { commitPresets() },
                 valueRange = minTemp.toFloat()..maxTemp.toFloat()
             )
         }
@@ -277,21 +317,32 @@ fun SeshPresetScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CircleStepButton("-") {
-                    if (isHerbMode) herbTime = (herbTime - 5).coerceIn(minTime, maxTime)
-                    else waxTime = (waxTime - 5).coerceIn(minTime, maxTime)
+                    if (isHerbMode) {
+                        draftHerb[editingSlot] = curHerb.copy(timeSec = (curHerb.timeSec - 1).coerceIn(minTime, maxTime))
+                    } else {
+                        draftWax[editingSlot] = curWax.copy(timeSec = (curWax.timeSec - 1).coerceIn(minTime, maxTime))
+                    }
+                    commitPresets()
                 }
                 Text("$mins:${secs.toString().padStart(2, '0')}", color = CartaColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 CircleStepButton("+") {
-                    if (isHerbMode) herbTime = (herbTime + 5).coerceIn(minTime, maxTime)
-                    else waxTime = (waxTime + 5).coerceIn(minTime, maxTime)
+                    if (isHerbMode) {
+                        draftHerb[editingSlot] = curHerb.copy(timeSec = (curHerb.timeSec + 1).coerceIn(minTime, maxTime))
+                    } else {
+                        draftWax[editingSlot] = curWax.copy(timeSec = (curWax.timeSec + 1).coerceIn(minTime, maxTime))
+                    }
+                    commitPresets()
                 }
             }
             CartaSleekSlider(
                 value = activeTime.toFloat(),
                 onValueChange = {
                     val v = it.roundToInt()
-                    if (isHerbMode) herbTime = v else waxTime = v
+                    if (isHerbMode) draftHerb[editingSlot] = curHerb.copy(timeSec = v)
+                    else draftWax[editingSlot] = curWax.copy(timeSec = v)
+                    isDirty = true
                 },
+                onValueChangeFinished = { commitPresets() },
                 valueRange = minTime.toFloat()..maxTime.toFloat()
             )
         }
@@ -299,10 +350,10 @@ fun SeshPresetScreen(
         // DONE Button
         Button(
             onClick = {
-                onSavePreset(editingSlot, waxTemp, waxTime, herbTemp, herbTime)
+                commitPresets()
                 onBack()
             },
-            enabled = state.isConnected,
+            enabled = true,
             colors = ButtonDefaults.buttonColors(
                 containerColor = CartaColors.Mint,
                 contentColor = Color.Black,

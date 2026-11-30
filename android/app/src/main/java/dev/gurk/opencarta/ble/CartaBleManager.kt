@@ -483,7 +483,13 @@ class CartaBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            isWriting.set(false)
+            mainHandler.removeCallbacks(writeUnlockRunnable)
+            mainHandler.postDelayed(writeUnlockRunnable, 60)
+        }
+    }
+
+    private val writeUnlockRunnable = Runnable {
+        if (isWriting.compareAndSet(true, false)) {
             drainWriteQueue()
         }
     }
@@ -561,15 +567,13 @@ class CartaBleManager(private val context: Context) {
         }
 
         if (!ok) {
+            mainHandler.removeCallbacks(writeUnlockRunnable)
             isWriting.set(false)
             addLog("INFO", "Write failed for $label")
         } else {
-            // Fallback unlock in case onCharacteristicWrite isn't triggered rapidly on some stacks
-            mainHandler.postDelayed({
-                if (isWriting.compareAndSet(true, false)) {
-                    drainWriteQueue()
-                }
-            }, 90)
+            // Fallback unlock in case onCharacteristicWrite isn't triggered on some stacks
+            mainHandler.removeCallbacks(writeUnlockRunnable)
+            mainHandler.postDelayed(writeUnlockRunnable, 180)
         }
     }
 
@@ -677,6 +681,61 @@ class CartaBleManager(private val context: Context) {
         enqueuePacket(pkt, "POWER OFF (0x11 af)")
     }
 
+    fun saveHeatPresets(
+        waxPresets: Map<Int, HeatPreset>,
+        herbPresets: Map<Int, HeatPreset>,
+        editedSlot: Int
+    ) {
+        val cur = _state.value
+        val isF = cur.isFahrenheit
+        val nextWaxC = cur.concentratePresetsC.toMutableMap()
+        val nextWaxF = cur.concentratePresetsF.toMutableMap()
+        val nextHerbC = cur.herbPresetsC.toMutableMap()
+        val nextHerbF = cur.herbPresetsF.toMutableMap()
+
+        waxPresets.forEach { (s, p) ->
+            val c = if (isF) kotlin.math.round((p.temp - 32) * 5.0 / 9.0).toInt() else p.temp
+            val f = if (isF) p.temp else kotlin.math.round(p.temp * 9.0 / 5.0 + 32.0).toInt()
+            nextWaxC[s] = HeatPreset(c, p.timeSec)
+            nextWaxF[s] = HeatPreset(f, p.timeSec)
+        }
+        herbPresets.forEach { (s, p) ->
+            val c = if (isF) kotlin.math.round((p.temp - 32) * 5.0 / 9.0).toInt() else p.temp
+            val f = if (isF) p.temp else kotlin.math.round(p.temp * 9.0 / 5.0 + 32.0).toInt()
+            nextHerbC[s] = HeatPreset(c, p.timeSec)
+            nextHerbF[s] = HeatPreset(f, p.timeSec)
+        }
+
+        val activeSlot = cur.activeHeatPreset
+        val activeWax = (if (isF) nextWaxF else nextWaxC)[activeSlot]
+        val activeHerb = (if (isF) nextHerbF else nextHerbC)[activeSlot]
+
+        _state.update {
+            it.copy(
+                concentratePresetsC = nextWaxC,
+                concentratePresetsF = nextWaxF,
+                herbPresetsC = nextHerbC,
+                herbPresetsF = nextHerbF,
+                isManualHeat = false,
+                waxTemp = activeWax?.temp ?: it.waxTemp,
+                waxTimerSec = activeWax?.timeSec ?: it.waxTimerSec,
+                herbTemp = activeHerb?.temp ?: it.herbTemp,
+                herbTimerSec = activeHerb?.timeSec ?: it.herbTimerSec
+            )
+        }
+        saveCachedPresets()
+
+        val pkt66 = CartaPackets.buildPresetTable66(
+            presets = if (isF) nextWaxF else nextWaxC,
+            unitByte = cur.unitByte
+        )
+        val editedWax = waxPresets[editedSlot]
+        enqueuePacket(
+            pkt66,
+            "SAVE PRESET TABLE (0x66, P$editedSlot=${editedWax?.temp ?: cur.waxTemp}°/${editedWax?.timeSec ?: cur.waxTimerSec}s)"
+        )
+    }
+
     fun sendCcCommand(
         actionByte: Int,
         targetPresetSlot: Int? = null,
@@ -691,6 +750,16 @@ class CartaBleManager(private val context: Context) {
             return
         }
         val slot = targetPresetSlot ?: cur.activeHeatPreset
+        if (actionByte == 0x00 && slot in 1..5) {
+            val waxMap = (if (cur.isFahrenheit) cur.concentratePresetsF else cur.concentratePresetsC)
+                .toMutableMap()
+                .apply { put(slot, HeatPreset(waxTemp, waxTimerSec)) }
+            val herbMap = (if (cur.isFahrenheit) cur.herbPresetsF else cur.herbPresetsC)
+                .toMutableMap()
+                .apply { put(slot, HeatPreset(herbTemp, herbTimerSec)) }
+            saveHeatPresets(waxMap, herbMap, slot)
+            return
+        }
         val pkt = CartaPackets.buildCcCommand(
             herbTemp = herbTemp,
             waxTemp = waxTemp,
@@ -703,52 +772,16 @@ class CartaBleManager(private val context: Context) {
         val label = when (actionByte) {
             0xA5 -> "START SESH"
             0xAF -> "STOP SESH"
-            else -> if (slot == 0) "LIVE TEMP ADJUST" else "SAVE TO PRESET"
+            else -> "LIVE TEMP ADJUST"
         }
-        var presetTablePkt: ByteArray? = null
         _state.update {
-            if (actionByte == 0x00 && slot in 1..5) {
-                val isF = cur.isFahrenheit
-                val waxC = if (isF) kotlin.math.round((waxTemp - 32) * 5.0 / 9.0).toInt() else waxTemp
-                val waxF = if (isF) waxTemp else kotlin.math.round(waxTemp * 9.0 / 5.0 + 32.0).toInt()
-                val herbC = if (isF) kotlin.math.round((herbTemp - 32) * 5.0 / 9.0).toInt() else herbTemp
-                val herbF = if (isF) herbTemp else kotlin.math.round(herbTemp * 9.0 / 5.0 + 32.0).toInt()
-
-                val nextWaxC = it.concentratePresetsC.toMutableMap().apply { put(slot, HeatPreset(waxC, waxTimerSec)) }
-                val nextWaxF = it.concentratePresetsF.toMutableMap().apply { put(slot, HeatPreset(waxF, waxTimerSec)) }
-                val nextHerbC = it.herbPresetsC.toMutableMap().apply { put(slot, HeatPreset(herbC, herbTimerSec)) }
-                val nextHerbF = it.herbPresetsF.toMutableMap().apply { put(slot, HeatPreset(herbF, herbTimerSec)) }
-
-                presetTablePkt = CartaPackets.buildPresetTable66(
-                    presets = if (isF) nextWaxF else nextWaxC,
-                    unitByte = cur.unitByte
-                )
-
-                val isCurrentSlot = slot == it.activeHeatPreset
-                it.copy(
-                    concentratePresetsC = nextWaxC,
-                    concentratePresetsF = nextWaxF,
-                    herbPresetsC = nextHerbC,
-                    herbPresetsF = nextHerbF,
-                    isManualHeat = if (isCurrentSlot) false else it.isManualHeat,
-                    waxTemp = if (isCurrentSlot) waxTemp else it.waxTemp,
-                    waxTimerSec = if (isCurrentSlot) waxTimerSec else it.waxTimerSec,
-                    herbTemp = if (isCurrentSlot) herbTemp else it.herbTemp,
-                    herbTimerSec = if (isCurrentSlot) herbTimerSec else it.herbTimerSec
-                )
-            } else {
-                it.copy(
-                    isManualHeat = if (slot == 0 && actionByte == 0x00) true else it.isManualHeat,
-                    waxTemp = waxTemp,
-                    waxTimerSec = waxTimerSec,
-                    herbTemp = herbTemp,
-                    herbTimerSec = herbTimerSec
-                )
-            }
-        }
-        presetTablePkt?.let {
-            saveCachedPresets()
-            enqueuePacket(it, "SAVE PRESET TABLE (0x66, P$slot=${waxTemp}°/${waxTimerSec}s)")
+            it.copy(
+                isManualHeat = if (slot == 0 && actionByte == 0x00) true else it.isManualHeat,
+                waxTemp = waxTemp,
+                waxTimerSec = waxTimerSec,
+                herbTemp = herbTemp,
+                herbTimerSec = herbTimerSec
+            )
         }
         enqueuePacket(pkt, "$label (${waxTemp}°, ${waxTimerSec}s, P$slot)")
     }
@@ -850,7 +883,7 @@ class CartaBleManager(private val context: Context) {
                         standbyCountdown = standby
                     )
                 }
-                _telemetryTicks.tryEmit(TelemetryTick(curTemp, waxTemp, remSec, u))
+                _telemetryTicks.tryEmit(TelemetryTick(curTemp, _state.value.waxTemp, remSec, u))
             }
 
             op == 0xDD && b.size == 20 && (b[1].toInt() and 0xFF) == 0x01 -> {
