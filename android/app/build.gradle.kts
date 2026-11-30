@@ -14,8 +14,8 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "1.0.4"
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
     }
 
     buildTypes {

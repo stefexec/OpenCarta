@@ -1,0 +1,3 @@
+- Fixed preset saving by sending only 0x66 (without trailing 0xCC) and adding 60ms BLE write queue pacing
+- Saved Sesh Preset edits automatically on slider release, +/- steps (1s duration steps), slot switch, and Back navigation
+- Added +10s hardware double-click Sesh Boost tracking and ignored early preheat aborts in session history & badges
