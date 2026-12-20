@@ -73,10 +73,11 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge()
 
-        bleManager = CartaBleManager(applicationContext)
-        curveRepo = CurveRepository(applicationContext, bleManager)
-        historyRepo = SessionHistoryRepository(applicationContext, bleManager)
-        achievementsRepo = AchievementsRepository(applicationContext, bleManager, historyRepo, curveRepo)
+        val app = application as OpenCartaApp
+        bleManager = app.bleManager
+        curveRepo = app.curveRepo
+        historyRepo = app.historyRepo
+        achievementsRepo = app.achievementsRepo
 
         requestBlePermissionsAndScan()
 
@@ -117,8 +118,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        bleManager.stopScan()
-        bleManager.disconnect()
+        // Only tear down BLE when the user actually leaves the app, not on a configuration
+        // change (the connection lives in OpenCartaApp and survives the recreation).
+        if (isFinishing && !isChangingConfigurations) {
+            bleManager.stopScan()
+            bleManager.disconnect()
+        }
     }
 }
 

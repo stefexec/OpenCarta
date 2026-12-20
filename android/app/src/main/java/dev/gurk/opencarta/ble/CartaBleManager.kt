@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -29,18 +30,10 @@ data class TelemetryTick(
     val unitByte: Int
 )
 
-data class OfflineSessionRecord(
-    val totalRecords: Int,
-    val index: Int,
-    val flags: Int,
-    val year: Int,
-    val month: Int,
-    val day: Int,
-    val hour: Int,
-    val minute: Int,
-    val durationSec: Int,
-    val temp: Int,
-    val unitByte: Int
+private data class PendingWrite(
+    val bytes: ByteArray,
+    val label: String,
+    val attempt: Int = 0
 )
 
 @SuppressLint("MissingPermission")
@@ -81,13 +74,23 @@ class CartaBleManager(private val context: Context) {
     private val _ledCustomized = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val ledCustomized = _ledCustomized.asSharedFlow()
 
-    private var gatt: BluetoothGatt? = null
-    private var writeChar: BluetoothGattCharacteristic? = null
-    private var notifyChar: BluetoothGattCharacteristic? = null
+    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var writeChar: BluetoothGattCharacteristic? = null
+    @Volatile private var notifyChar: BluetoothGattCharacteristic? = null
 
     private val disReadQueue = ConcurrentLinkedQueue<BluetoothGattCharacteristic>()
-    private val writeQueue = ConcurrentLinkedQueue<Pair<ByteArray, String>>()
+    private val writeQueue = ConcurrentLinkedDeque<PendingWrite>()
     private val isWriting = AtomicBoolean(false)
+
+    /**
+     * False until the DIS reads are done. Android allows only one outstanding GATT operation,
+     * so writes queued in the meantime wait instead of failing with "busy".
+     */
+    private val linkReady = AtomicBoolean(false)
+
+    /** Offline history is pulled once per connection (on the first `0xaa` with a non-zero total). */
+    private val historySyncedThisConnection = AtomicBoolean(false)
+    private var historySyncJob: Job? = null
     private val logIdGen = AtomicLong(1)
     private var last99Key = ""
     private var isScanning = false
@@ -329,12 +332,22 @@ class CartaBleManager(private val context: Context) {
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
-    fun disconnect() {
+    /** Clears everything that belongs to a single GATT connection. */
+    private fun resetLinkState() {
+        mainHandler.removeCallbacks(writeUnlockRunnable)
+        historySyncJob?.cancel()
+        historySyncJob = null
         writeQueue.clear()
         disReadQueue.clear()
         isWriting.set(false)
+        linkReady.set(false)
+        historySyncedThisConnection.set(false)
         writeChar = null
         notifyChar = null
+    }
+
+    fun disconnect() {
+        resetLinkState()
         try {
             gatt?.disconnect()
             gatt?.close()
@@ -360,13 +373,11 @@ class CartaBleManager(private val context: Context) {
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 addLog("INFO", "Disconnected (status=$status)")
-                writeQueue.clear()
-                disReadQueue.clear()
-                isWriting.set(false)
-                writeChar = null
-                notifyChar = null
                 try { g.close() } catch (_: Exception) {}
-                if (gatt == g) gatt = null
+                // Ignore late callbacks from a previous GATT instance (e.g. after a quick reconnect)
+                if (gatt != null && gatt != g) return
+                resetLinkState()
+                gatt = null
                 synchronized(discoveredMap) {
                     discoveredMap.clear()
                     _scannedDevices.value = emptyList()
@@ -498,8 +509,18 @@ class CartaBleManager(private val context: Context) {
         _state.update { it.copy(connectionStatus = ConnectionStatus.CONNECTED) }
         addLog("INFO", "Notifications enabled! Reading device info & syncing...")
         if (!readNextDis(g)) {
-            sendTimeSync()
+            onLinkReady()
+        } else {
+            // Safety net: if a DIS read callback never arrives, don't hold the handshake forever.
+            mainHandler.postDelayed({ if (gatt === g) onLinkReady() }, 3000)
         }
+    }
+
+    /** DIS reads are done: send the handshake first, then anything the UI queued meanwhile. */
+    private fun onLinkReady() {
+        if (!linkReady.compareAndSet(false, true)) return
+        writeQueue.offerFirst(PendingWrite(CartaPackets.buildTimeSyncUtc(), "Time Sync UTC (0xdd)"))
+        drainWriteQueue()
     }
 
     private fun readNextDis(g: BluetoothGatt): Boolean {
@@ -527,7 +548,7 @@ class CartaBleManager(private val context: Context) {
             }
         }
         if (!readNextDis(g)) {
-            sendTimeSync()
+            onLinkReady()
         }
     }
 
@@ -535,18 +556,20 @@ class CartaBleManager(private val context: Context) {
 
     fun enqueuePacket(bytes: ByteArray, label: String = "") {
         if (!_state.value.isConnected || writeChar == null || gatt == null) return
-        writeQueue.add(bytes to label)
+        writeQueue.add(PendingWrite(bytes, label))
         drainWriteQueue()
     }
 
     private fun drainWriteQueue() {
+        if (!linkReady.get()) return
         if (!isWriting.compareAndSet(false, true)) return
         val next = writeQueue.poll()
         if (next == null) {
             isWriting.set(false)
             return
         }
-        val (bytes, label) = next
+        val bytes = next.bytes
+        val label = next.label
         val g = gatt
         val ch = writeChar
         if (g == null || ch == null) {
@@ -554,7 +577,9 @@ class CartaBleManager(private val context: Context) {
             return
         }
 
-        addLog("TX", "${CartaPackets.toHex(bytes)}${if (label.isNotEmpty()) "  // $label" else ""}")
+        if (next.attempt == 0) {
+            addLog("TX", "${CartaPackets.toHex(bytes)}${if (label.isNotEmpty()) "  // $label" else ""}")
+        }
 
         val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             g.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothStatusCodes.SUCCESS
@@ -567,9 +592,15 @@ class CartaBleManager(private val context: Context) {
         }
 
         if (!ok) {
+            // Usually "busy" (another GATT op in flight). Retry a few times, then drop the
+            // packet, but always keep draining so the rest of the queue doesn't get stuck.
+            if (next.attempt < MAX_WRITE_RETRIES) {
+                writeQueue.offerFirst(next.copy(attempt = next.attempt + 1))
+            } else {
+                addLog("INFO", "Write failed for ${label.ifEmpty { CartaPackets.toHex(bytes) }} (dropped after ${next.attempt + 1} attempts)")
+            }
             mainHandler.removeCallbacks(writeUnlockRunnable)
-            isWriting.set(false)
-            addLog("INFO", "Write failed for $label")
+            mainHandler.postDelayed(writeUnlockRunnable, 100)
         } else {
             // Fallback unlock in case onCharacteristicWrite isn't triggered on some stacks
             mainHandler.removeCallbacks(writeUnlockRunnable)
@@ -584,7 +615,8 @@ class CartaBleManager(private val context: Context) {
     fun syncSessionHistory(totalRecords: Int = _state.value.dabCounter1.toInt()) {
         if (totalRecords <= 0 || !_state.value.isConnected) return
         val startIdx = maxOf(1, totalRecords - 30)
-        scope.launch {
+        historySyncJob?.cancel()
+        historySyncJob = scope.launch {
             for (idx in totalRecords downTo startIdx) {
                 enqueuePacket(
                     CartaPackets.buildQuerySessionFa(totalRecords, idx),
@@ -749,7 +781,10 @@ class CartaBleManager(private val context: Context) {
             addLog("SYS", "Blocked START SESH: no atomizer attached")
             return
         }
-        val slot = targetPresetSlot ?: cur.activeHeatPreset
+        // Start/stop after a manual temp/timer scrub uses slot 0, exactly like the curve
+        // runner (verified on-device): a preset slot here would pair the manual values with
+        // a preset index the device may prefer over them.
+        val slot = targetPresetSlot ?: if (actionByte != 0x00 && cur.isManualHeat) 0 else cur.activeHeatPreset
         if (actionByte == 0x00 && slot in 1..5) {
             val waxMap = (if (cur.isFahrenheit) cur.concentratePresetsF else cur.concentratePresetsC)
                 .toMutableMap()
@@ -797,7 +832,7 @@ class CartaBleManager(private val context: Context) {
     }
 
     fun sendRename(newName: String) {
-        val trimmed = newName.trim().take(29)
+        val trimmed = CartaPackets.truncateUtf8(newName)
         if (trimmed.isEmpty()) return
         val (p1, p2) = CartaPackets.buildRenamePackets(trimmed)
         _state.update { it.copy(deviceName = trimmed) }
@@ -830,100 +865,69 @@ class CartaBleManager(private val context: Context) {
 
     private fun handleNotification(b: ByteArray) {
         if (b.isEmpty()) return
-        val op = b[0].toInt() and 0xFF
         val hideSpam = _hideRepetitiveLogs.value
+        val hex = CartaPackets.toHex(b)
 
-        when {
-            op == 0x99 && b.size == 20 -> {
-                val atomizerAttached = (b[2].toInt() and 0x40) != 0
-                val u = b[3].toInt() and 0xFF
-                val rawPreset = b[4].toInt() and 0x0F
-                val remSec = b[5].toInt() and 0xFF
-                val curTemp = ((b[6].toInt() and 0xFF) shl 8) or (b[7].toInt() and 0xFF)
-                val herbTemp = ((b[8].toInt() and 0xFF) shl 8) or (b[9].toInt() and 0xFF)
-                val waxTemp = ((b[10].toInt() and 0xFF) shl 8) or (b[11].toInt() and 0xFF)
-                val battery = b[12].toInt() and 0xFF
-                val ledPreset = (b[13].toInt() and 0xF0) ushr 4
-                val ledBright = b[13].toInt() and 0x0F
-                val herbTimer = b[14].toInt() and 0xFF
-                val waxTimer = b[15].toInt() and 0xFF
-                val charging = (b[16].toInt() and 0xFF) != 0
-                val vibe = (b[17].toInt() and 0xF0) ushr 4
-                val lowPower = (b[17].toInt() and 0x0F) != 0
-                val standby = b[18].toInt() and 0xFF
-
-                val key = "${b[2].toInt() and 0xFF}-$u-$rawPreset-$remSec-$waxTemp-$battery-${b[13].toInt() and 0xFF}-${b[16].toInt() and 0xFF}-${b[17].toInt() and 0xFF}"
+        when (val n = CartaParser.parse(b)) {
+            is CartaNotification.Status -> {
+                val st = n.status
+                val key = "${b[2].toInt() and 0xFF}-${st.unitByte}-${st.rawPreset}-${st.remainingSec}-${st.waxTemp}-" +
+                    "${st.batteryPercent}-${b[13].toInt() and 0xFF}-${b[16].toInt() and 0xFF}-${b[17].toInt() and 0xFF}"
                 if (!hideSpam || key != last99Key) {
-                    addLog("RX", "${CartaPackets.toHex(b)}  // Status (0x99)")
+                    addLog("RX", "$hex  // Status (0x99)")
                     last99Key = key
                 }
 
                 _state.update {
-                    val isManual = rawPreset == 0
-                    val presetSlot = if (rawPreset in 1..5) rawPreset else it.activeHeatPreset
-                    val presetTbl = if (u == 0x11) it.concentratePresetsF else it.concentratePresetsC
-                    val activePreset = if (!isManual) presetTbl[presetSlot] else null
+                    val presetSlot = if (st.rawPreset in 1..5) st.rawPreset else it.activeHeatPreset
+                    val presetTbl = if (st.unitByte == 0x11) it.concentratePresetsF else it.concentratePresetsC
+                    val activePreset = if (!st.isManual) presetTbl[presetSlot] else null
                     it.copy(
-                        unitByte = u,
-                        hasAtomizer = atomizerAttached,
+                        unitByte = st.unitByte,
+                        hasAtomizer = st.atomizerAttached,
                         activeHeatPreset = presetSlot,
-                        isManualHeat = isManual,
-                        remainingSec = remSec,
-                        currentTemp = curTemp,
-                        herbTemp = herbTemp,
-                        waxTemp = activePreset?.temp ?: waxTemp,
-                        batteryPercent = battery,
-                        isCharging = charging,
-                        activeLedPreset = ledPreset,
-                        ledBrightness = if (ledBright > 0) ledBright else it.ledBrightness,
-                        herbTimerSec = herbTimer,
-                        waxTimerSec = activePreset?.timeSec ?: waxTimer,
-                        vibeLevel = if (vibe > 0) vibe else it.vibeLevel,
-                        lowPowerMode = lowPower,
-                        standbyCountdown = standby
+                        isManualHeat = st.isManual,
+                        remainingSec = st.remainingSec,
+                        currentTemp = st.currentTemp,
+                        herbTemp = st.herbTemp,
+                        waxTemp = activePreset?.temp ?: st.waxTemp,
+                        batteryPercent = st.batteryPercent,
+                        isCharging = st.isCharging,
+                        activeLedPreset = st.ledPreset,
+                        ledBrightness = if (st.ledBrightness > 0) st.ledBrightness else it.ledBrightness,
+                        herbTimerSec = st.herbTimerSec,
+                        waxTimerSec = activePreset?.timeSec ?: st.waxTimerSec,
+                        vibeLevel = if (st.vibeLevel > 0) st.vibeLevel else it.vibeLevel,
+                        lowPowerMode = st.lowPowerMode,
+                        standbyCountdown = st.standbyCountdown
                     )
                 }
-                _telemetryTicks.tryEmit(TelemetryTick(curTemp, _state.value.waxTemp, remSec, u))
+                _telemetryTicks.tryEmit(
+                    TelemetryTick(st.currentTemp, _state.value.waxTemp, st.remainingSec, st.unitByte)
+                )
             }
 
-            op == 0xDD && b.size == 20 && (b[1].toInt() and 0xFF) == 0x01 -> {
-                val phase = b[2].toInt() and 0xFF
+            is CartaNotification.SessionStream -> {
                 if (!hideSpam) {
-                    addLog("RX", "${CartaPackets.toHex(b)}  // Session Stream (phase=$phase)")
+                    addLog("RX", "$hex  // Session Stream (phase=${n.phase})")
                 }
-                _state.update { it.copy(sessionHeatingPhase = phase) }
+                _state.update { it.copy(sessionHeatingPhase = n.phase) }
             }
 
-            op == 0xAA && b.size == 19 -> {
-                fun u32(off: Int): Long =
-                    ((b[off].toLong() and 0xFF) shl 24) or
-                        ((b[off + 1].toLong() and 0xFF) shl 16) or
-                        ((b[off + 2].toLong() and 0xFF) shl 8) or
-                        (b[off + 3].toLong() and 0xFF)
-
-                val c1 = u32(2)
-                val c2 = u32(6)
-                val c3 = u32(10)
-                val c4 = u32(14)
-                addLog("RX", "${CartaPackets.toHex(b)}  // Dab Counters: $c1, $c2, $c3, $c4")
-                val prevTotal = _state.value.dabCounter1
+            is CartaNotification.DabCounters -> {
+                addLog("RX", "$hex  // Dab Counters: ${n.c1}, ${n.c2}, ${n.c3}, ${n.c4}")
                 _state.update {
-                    it.copy(dabCounter1 = c1, dabCounter2 = c2, dabCounter3 = c3, dabCounter4 = c4)
+                    it.copy(dabCounter1 = n.c1, dabCounter2 = n.c2, dabCounter3 = n.c3, dabCounter4 = n.c4)
                 }
-                if (prevTotal == 0L && c1 > 0L) {
-                    syncSessionHistory(c1.toInt())
+                if (n.c1 > 0L && historySyncedThisConnection.compareAndSet(false, true)) {
+                    syncSessionHistory(n.c1.toInt())
                 }
             }
 
-            (op == 0x22 || op == 0x33 || op == 0x44 || op == 0x55) && b.size == 18 -> {
-                val map = mutableMapOf<Int, HeatPreset>()
-                for (i in 0 until 5) {
-                    val off = 2 + i * 3
-                    val temp = ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
-                    val time = b[off + 2].toInt() and 0xFF
-                    map[i + 1] = HeatPreset(temp, time)
-                }
-                addLog("RX", "${CartaPackets.toHex(b)}  // Preset Table (0x${op.toString(16)})")
+            is CartaNotification.PresetTable -> {
+                val op = n.opcode
+                val map = n.presets
+                addLog("RX", "$hex  // Preset Table (0x${op.toString(16)})")
                 _state.update {
                     val active = map[it.activeHeatPreset]
                     when (op) {
@@ -945,53 +949,31 @@ class CartaBleManager(private val context: Context) {
                 saveCachedPresets()
             }
 
-            op in 0xE6..0xEA && b.size == 20 -> {
-                val slot = 0xEA - op + 1
-                val mode = LedAnimationMode.fromByte(b[3].toInt() and 0xFF)
-                val colors = (0 until 5).map { i ->
-                    val off = 4 + i * 3
-                    ((b[off].toInt() and 0xFF) shl 16) or
-                        ((b[off + 1].toInt() and 0xFF) shl 8) or
-                        (b[off + 2].toInt() and 0xFF)
-                }
-                addLog("RX", "${CartaPackets.toHex(b)}  // Stored LED Slot $slot")
+            is CartaNotification.LedSlot -> {
+                addLog("RX", "$hex  // Stored LED Slot ${n.slot}")
                 _state.update {
                     val updated = it.ledPresets.toMutableMap()
-                    updated[slot] = LedPresetConfig(mode, colors)
+                    updated[n.slot] = n.config
                     it.copy(ledPresets = updated)
                 }
             }
 
-            op == 0xD2 && b.size == 7 -> {
-                val ledSec = ((b[2].toInt() and 0xFF) shl 8) or (b[3].toInt() and 0xFF)
-                val sleepSec = ((b[4].toInt() and 0xFF) shl 8) or (b[5].toInt() and 0xFF)
-                addLog("RX", "${CartaPackets.toHex(b)}  // Timeouts: LED=${ledSec}s, Sleep=${sleepSec}s")
-                _state.update {
-                    it.copy(ledTimeoutSec = ledSec, sleepTimeoutSec = sleepSec)
-                }
+            is CartaNotification.Timeouts -> {
+                addLog("RX", "$hex  // Timeouts: LED=${n.ledSec}s, Sleep=${n.sleepSec}s")
+                _state.update { it.copy(ledTimeoutSec = n.ledSec, sleepTimeoutSec = n.sleepSec) }
             }
 
-            op == 0xFC && b.size == 18 -> {
-                val total = ((b[2].toInt() and 0xFF) shl 8) or (b[3].toInt() and 0xFF)
-                val idx = ((b[4].toInt() and 0xFF) shl 8) or (b[5].toInt() and 0xFF)
-                val flags = b[6].toInt() and 0xFF
-                val year = ((b[7].toInt() and 0xFF) shl 8) or (b[8].toInt() and 0xFF)
-                val month = b[9].toInt() and 0xFF
-                val day = b[10].toInt() and 0xFF
-                val hour = b[11].toInt() and 0xFF
-                val minute = b[12].toInt() and 0xFF
-                val dur = b[13].toInt() and 0xFF
-                val temp = ((b[14].toInt() and 0xFF) shl 8) or (b[15].toInt() and 0xFF)
-                val unit = b[16].toInt() and 0xFF
-                addLog("RX", "${CartaPackets.toHex(b)}  // Session #$idx/$total ($year-$month-$day $hour:$minute, ${temp}°, ${dur}s)")
-                _offlineSessions.tryEmit(
-                    OfflineSessionRecord(total, idx, flags, year, month, day, hour, minute, dur, temp, unit)
+            is CartaNotification.SessionRecord -> {
+                val r = n.record
+                addLog(
+                    "RX",
+                    "$hex  // Session #${r.index}/${r.totalRecords} (%04d-%02d-%02d %02d:%02d UTC, ${r.temp}°, ${r.durationSec}s)"
+                        .format(r.year, r.month, r.day, r.hour, r.minute)
                 )
+                _offlineSessions.tryEmit(r)
             }
 
-            else -> {
-                addLog("RX", CartaPackets.toHex(b))
-            }
+            is CartaNotification.Unknown -> addLog("RX", hex)
         }
     }
 
@@ -1002,5 +984,8 @@ class CartaBleManager(private val context: Context) {
             (current + entry).takeLast(250)
         }
     }
-}
 
+    private companion object {
+        const val MAX_WRITE_RETRIES = 3
+    }
+}

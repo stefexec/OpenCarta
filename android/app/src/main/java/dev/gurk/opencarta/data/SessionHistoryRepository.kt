@@ -2,6 +2,7 @@ package dev.gurk.opencarta.data
 
 import android.content.Context
 import dev.gurk.opencarta.ble.CartaBleManager
+import dev.gurk.opencarta.ble.OfflineSessionRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -14,6 +15,7 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
@@ -29,8 +31,110 @@ data class DabSessionEntry(
     val startTime: String = time,
     val timestampMs: Long = 0L,
     val startBattery: Int = -1,
-    val completedNaturally: Boolean = true
+    val completedNaturally: Boolean = true,
+    /** For live entries: id of the device log record (`sync_...`) that describes the same session. */
+    val deviceRecordId: String? = null
 )
+
+/**
+ * Pure helpers for turning `0xfc` device log records into history entries and for
+ * recognising records that describe a session the app already recorded live.
+ */
+object SessionSync {
+    /** Max distance between a live session's start and a device record's timestamp. */
+    const val MATCH_WINDOW_MS = 5 * 60 * 1000L
+    private const val TEMP_TOLERANCE_C = 3
+
+    /** Stable id built from the raw UTC fields (unchanged from earlier versions, so old ids still dedupe). */
+    fun recordId(rec: OfflineSessionRecord): String =
+        "sync_%04d-%02d-%02d_%02d:%02d_${rec.temp}_${rec.durationSec}"
+            .format(rec.year, rec.month, rec.day, rec.hour, rec.minute)
+
+    fun entryFromRecord(rec: OfflineSessionRecord, zone: ZoneId = ZoneId.systemDefault()): DabSessionEntry? {
+        if (rec.year !in 2020..2100) return null
+        val local = rec.localDateTime(zone) ?: return null
+        val time = "%02d:%02d".format(local.hour, local.minute)
+        return DabSessionEntry(
+            id = recordId(rec),
+            date = local.toLocalDate().toString(),
+            time = time,
+            temp = rec.temp,
+            unitSymbol = if (rec.unitByte == 0x11) "°F" else "°C",
+            durationSec = rec.durationSec,
+            source = "Device Sync",
+            startTime = time,
+            timestampMs = local.toInstant().toEpochMilli()
+        )
+    }
+
+    private fun tempC(e: DabSessionEntry): Int =
+        if (e.unitSymbol == "°F") CurveRepository.fToC(e.temp) else e.temp
+
+    /**
+     * Returns the index of the live entry in [sessions] that [synced] duplicates, or -1.
+     * A live entry matches when it isn't linked to another record yet, started within
+     * [MATCH_WINDOW_MS] of the record's timestamp and used (almost) the same temperature.
+     */
+    fun findLiveMatch(sessions: List<DabSessionEntry>, synced: DabSessionEntry): Int {
+        if (synced.timestampMs <= 0L) return -1
+        var best = -1
+        var bestDist = Long.MAX_VALUE
+        sessions.forEachIndexed { i, e ->
+            if (e.source != "Live" || e.timestampMs <= 0L || e.deviceRecordId != null) return@forEachIndexed
+            val dist = kotlin.math.abs(e.timestampMs - synced.timestampMs)
+            if (dist <= MATCH_WINDOW_MS &&
+                kotlin.math.abs(tempC(e) - tempC(synced)) <= TEMP_TOLERANCE_C &&
+                dist < bestDist
+            ) {
+                best = i
+                bestDist = dist
+            }
+        }
+        return best
+    }
+
+    /**
+     * Adds [synced] to [sessions] unless it is already known. If it duplicates a live entry,
+     * the live entry is kept (it has richer data) and only linked to the record id.
+     * Returns null when nothing changed.
+     */
+    fun merge(sessions: List<DabSessionEntry>, synced: DabSessionEntry): List<DabSessionEntry>? {
+        if (sessions.any { it.id == synced.id || it.deviceRecordId == synced.id }) return null
+        val match = findLiveMatch(sessions, synced)
+        return if (match >= 0) {
+            sessions.toMutableList().apply { this[match] = this[match].copy(deviceRecordId = synced.id) }
+        } else {
+            sessions + synced
+        }
+    }
+
+    private val legacyIdRegex = Regex("""^sync_(\d{4})-(\d{2})-(\d{2})_(\d{2}):(\d{2})_(\d+)_(\d+)$""")
+
+    /**
+     * Schema v1 stored synced entries with the device's raw **UTC** date/time. Re-derives
+     * them in local time and folds duplicates of live entries into those entries.
+     */
+    fun migrateV1(sessions: List<DabSessionEntry>, zone: ZoneId = ZoneId.systemDefault()): List<DabSessionEntry> {
+        var out = sessions.filter { it.source != "Device Sync" }
+        for (old in sessions.filter { it.source == "Device Sync" }) {
+            val m = legacyIdRegex.matchEntire(old.id)
+            val fixed = m?.destructured?.let { (y, mo, d, h, mi, temp, dur) ->
+                entryFromRecord(
+                    OfflineSessionRecord(
+                        totalRecords = 0, index = 0, flags = 0,
+                        year = y.toInt(), month = mo.toInt(), day = d.toInt(),
+                        hour = h.toInt(), minute = mi.toInt(),
+                        durationSec = dur.toInt(), temp = temp.toInt(),
+                        unitByte = if (old.unitSymbol == "°F") 0x11 else 0x22
+                    ),
+                    zone
+                )
+            } ?: old
+            out = merge(out, fixed) ?: out
+        }
+        return out
+    }
+}
 
 data class MonthStats(
     val totalDabs: Int,
@@ -184,23 +288,14 @@ class SessionHistoryRepository(
 
         scope.launch {
             bleManager.offlineSessions.collect { rec ->
-                if (rec.year in 2020..2100 && rec.month in 1..12 && rec.day in 1..31) {
-                    val date = "%04d-%02d-%02d".format(rec.year, rec.month, rec.day)
-                    val time = "%02d:%02d".format(rec.hour, rec.minute)
-                    val unitStr = if (rec.unitByte == 0x11) "°F" else "°C"
-                    val id = "sync_${date}_${time}_${rec.temp}_${rec.durationSec}"
-                    addSession(
-                        DabSessionEntry(
-                            id = id,
-                            date = date,
-                            time = time,
-                            temp = rec.temp,
-                            unitSymbol = unitStr,
-                            durationSec = rec.durationSec,
-                            source = "Device Sync"
-                        )
-                    )
-                }
+                // Device clock runs on UTC (like the official app): convert for display and
+                // skip records of sessions that were already recorded live.
+                val entry = SessionSync.entryFromRecord(rec) ?: return@collect
+                val current = _history.value
+                val merged = SessionSync.merge(current.sessions, entry) ?: return@collect
+                val next = current.copy(sessions = merged.takeLast(1000))
+                _history.value = next
+                saveToPrefs(next)
             }
         }
 
@@ -227,6 +322,17 @@ class SessionHistoryRepository(
     private fun addSession(entry: DabSessionEntry) {
         val current = _history.value
         if (current.sessions.any { it.id == entry.id }) return
+        // History sync can pull the device record of a session before it ends locally
+        // (e.g. app restarted mid-session): fold that record into the live entry.
+        val linked = current.sessions.indexOfFirst { it.source == "Device Sync" && SessionSync.findLiveMatch(listOf(entry), it) == 0 }
+        if (linked >= 0) {
+            val recordId = current.sessions[linked].id
+            val sessions = current.sessions.toMutableList().apply { removeAt(linked) } + entry.copy(deviceRecordId = recordId)
+            val next = current.copy(sessions = sessions.takeLast(1000))
+            _history.value = next
+            saveToPrefs(next)
+            return
+        }
         val next = current.copy(sessions = (current.sessions + entry).takeLast(1000))
         _history.value = next
         saveToPrefs(next)
@@ -252,7 +358,8 @@ class SessionHistoryRepository(
                         startTime = o.optString("startTime", timeStr),
                         timestampMs = o.optLong("timestampMs", 0L),
                         startBattery = o.optInt("startBattery", -1),
-                        completedNaturally = o.optBoolean("completedNaturally", true)
+                        completedNaturally = o.optBoolean("completedNaturally", true),
+                        deviceRecordId = if (o.has("deviceRecordId")) o.getString("deviceRecordId") else null
                     )
                 )
             }
@@ -261,6 +368,12 @@ class SessionHistoryRepository(
                 overrides[k] = oObj.getInt(k)
             }
         } catch (_: Exception) {
+        }
+        val schema = prefs.getInt(PREF_SCHEMA, 1)
+        if (schema < SCHEMA_VERSION) {
+            val migrated = SessionHistoryState(SessionSync.migrateV1(sessions), overrides)
+            saveToPrefs(migrated)
+            return migrated
         }
         return SessionHistoryState(sessions, overrides)
     }
@@ -281,6 +394,7 @@ class SessionHistoryRepository(
                     .put("timestampMs", s.timestampMs)
                     .put("startBattery", s.startBattery)
                     .put("completedNaturally", s.completedNaturally)
+                    .apply { s.deviceRecordId?.let { put("deviceRecordId", it) } }
             )
         }
         val oObj = JSONObject()
@@ -288,7 +402,14 @@ class SessionHistoryRepository(
         prefs.edit()
             .putString("sessions_json", sArr.toString())
             .putString("daily_overrides_json", oObj.toString())
+            .putInt(PREF_SCHEMA, SCHEMA_VERSION)
             .apply()
+    }
+
+    private companion object {
+        const val PREF_SCHEMA = "schema_version"
+        /** v2: synced entries are stored in local time and linked to live duplicates. */
+        const val SCHEMA_VERSION = 2
     }
 }
 

@@ -183,8 +183,21 @@ data class CartaState(
 }
 
 object CartaPackets {
-    fun buildTimeSyncUtc(): ByteArray {
+    /** Max device name length in bytes (17 bytes in `0xac` + 12 bytes in `0xaf`). */
+    const val MAX_NAME_BYTES = 29
+
+    /** Concentrate target temperature limits, matching the app's sliders. */
+    val CONCENTRATE_RANGE_C = 150..340
+    val CONCENTRATE_RANGE_F = 300..650
+
+    /**
+     * Handshake / clock sync. The Carta's clock is always set to **UTC**, exactly like the
+     * official app, so `0xfc` session records carry UTC timestamps and must be converted
+     * to local time for display (see `deviceUtcToLocal`).
+     */
+    fun buildTimeSyncUtc(nowMillis: Long = System.currentTimeMillis()): ByteArray {
         val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        cal.timeInMillis = nowMillis
         val year = cal.get(Calendar.YEAR)
         val month = cal.get(Calendar.MONTH) + 1
         val day = cal.get(Calendar.DAY_OF_MONTH)
@@ -251,13 +264,15 @@ object CartaPackets {
         presets: Map<Int, HeatPreset>,
         unitByte: Int
     ): ByteArray {
-        val defaultTemp = if (unitByte == 0x11) 446 else 230
+        val isF = unitByte == 0x11
+        val defaultTemp = if (isF) 446 else 230
+        val range = if (isF) CONCENTRATE_RANGE_F else CONCENTRATE_RANGE_C
         val pkt = ByteArray(19)
         pkt[0] = 0x66.toByte()
         pkt[1] = 0x13.toByte()
         for (slot in 1..5) {
             val p = presets[slot] ?: HeatPreset(defaultTemp, 55)
-            val temp = p.temp.coerceIn(50, 650)
+            val temp = p.temp.coerceIn(range.first, range.last)
             val sec = p.timeSec.coerceIn(10, 240)
             val off = 2 + (slot - 1) * 3
             pkt[off] = ((temp shr 8) and 0xFF).toByte()
@@ -278,8 +293,29 @@ object CartaPackets {
         )
     }
 
+    /**
+     * Trims [name] and cuts it to at most [maxBytes] UTF-8 bytes without splitting a
+     * multi-byte character (umlauts, emoji) in half.
+     */
+    fun truncateUtf8(name: String, maxBytes: Int = MAX_NAME_BYTES): String {
+        val trimmed = name.trim()
+        val sb = StringBuilder()
+        var bytes = 0
+        var i = 0
+        while (i < trimmed.length) {
+            val cp = trimmed.codePointAt(i)
+            val cpStr = String(Character.toChars(cp))
+            val len = cpStr.toByteArray(Charsets.UTF_8).size
+            if (bytes + len > maxBytes) break
+            sb.append(cpStr)
+            bytes += len
+            i += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
+
     fun buildRenamePackets(newName: String): Pair<ByteArray, ByteArray> {
-        val raw = newName.trim().toByteArray(Charsets.UTF_8)
+        val raw = truncateUtf8(newName).toByteArray(Charsets.UTF_8)
         val p1 = ByteArray(20)
         p1[0] = 0xAC.toByte()
         p1[1] = 0x14

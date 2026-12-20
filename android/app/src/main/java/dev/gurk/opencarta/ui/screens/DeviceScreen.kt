@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
@@ -291,7 +292,7 @@ fun DeviceScreen(
             onClick = onOpenPacketLog
         )
         DeviceActionRow(
-            icon = if (state.isConnected) Icons.Default.BluetoothDisabled else Icons.Default.BluetoothSearching,
+            icon = if (state.isConnected) Icons.Default.BluetoothDisabled else Icons.AutoMirrored.Filled.BluetoothSearching,
             title = if (state.isConnected) "Disconnect Device" else "Connect a Device",
             subtitle = if (state.isConnected) "Close GATT connection to ${state.deviceName}" else "Open BLE scanner",
             enabled = true,
