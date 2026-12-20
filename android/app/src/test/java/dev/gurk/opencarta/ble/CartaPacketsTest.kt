@@ -131,6 +131,29 @@ class CartaPacketsTest {
     }
 
     @Test
+    fun presetTable66_matchesCapturedFrames1346_1471_1720() {
+        val base = mapOf(
+            1 to HeatPreset(227, 47),
+            2 to HeatPreset(257, 55),
+            3 to HeatPreset(268, 50),
+            4 to HeatPreset(279, 45),
+            5 to HeatPreset(296, 40)
+        )
+        assertArrayEquals(
+            hex("66 13 00 e3 2f 01 01 37 01 0c 32 01 17 2d 01 28 28 22 66"),
+            CartaPackets.buildPresetTable66(base, 0x22)
+        )
+        assertArrayEquals(
+            hex("66 13 00 e3 2f 01 03 39 01 0c 32 01 17 2d 01 28 28 22 66"),
+            CartaPackets.buildPresetTable66(base + (2 to HeatPreset(259, 57)), 0x22)
+        )
+        assertArrayEquals(
+            hex("66 13 00 e1 2d 01 01 37 01 0c 32 01 17 2d 01 28 28 22 66"),
+            CartaPackets.buildPresetTable66(base + (1 to HeatPreset(225, 45)), 0x22)
+        )
+    }
+
+    @Test
     fun querySession_matchesCapturedFrame9214() {
         assertArrayEquals(hex("fa 07 00 10 00 10 fa"), CartaPackets.buildQuerySessionFa(16, 16))
     }

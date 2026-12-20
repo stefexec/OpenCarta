@@ -1,6 +1,6 @@
 # Focus V Carta Sport — BLE Protocol Reference
 
-Reverse-engineered from Android HCI snoop logs (`btsnoop_hci_261111_231847.log` plus later charging / no-atomizer / power-off captures) of the official app talking to a Focus V Carta Sport (Telink Semiconductor BLE SoC). Verified compatible with **Carta Sport** and **Carta 2**.
+Reverse-engineered from Android HCI snoop logs (`btsnoop_hci_261111_231847.log`, `btsnoop_hci_261118_234246.log`, `btsnoop_hci_261130_203712.log` plus charging / no-atomizer / power-off / boost / abort captures) of the official app talking to a Focus V Carta Sport (Telink Semiconductor BLE SoC). Verified compatible with **Carta Sport** and **Carta 2**.
 
 > Device-specific identifiers (MAC address, serial number) in this document are anonymized. Byte values, framing and offsets are unchanged.
 
@@ -158,9 +158,9 @@ Configures one of the 5 LED preset slots (`0xe0` = Slot 1 .. `0xe4` = Slot 5), i
 
 ---
 
-### 3.4 Set Temperature / Save Preset / Start & Stop Session (`0xcc`, 16 bytes)
+### 3.4 Set Live Temperature / Start & Stop Session (`0xcc`, 16 bytes)
 
-Used to adjust target temperatures/timers, save them to a preset slot, start a heating session (`Byte 13 = 0xa5`), and stop/cancel an active session (`Byte 13 = 0xaf`).
+Used for live manual target temperature/timer changes (`Byte 12 = 0x00`, `Byte 13 = 0x00`), starting a heating session (`Byte 13 = 0xa5`), and stopping/cancelling an active session (`Byte 13 = 0xaf`). Saving presets to flash uses [`0x66`](#34b-save-concentrate-preset-table-to-flash-0x66-19-bytes), **not** `0xcc`.
 
 **Captured Start + Stop Sequence (Frames 24589 & 24636):**
 - **Start Session (`2147.918s`, Frame 24589):**
@@ -179,7 +179,7 @@ Used to adjust target temperatures/timers, save them to a preset slot, start a h
 | `9..10` | `0x0037`, `0x0032` | **Concentrate Session Timer** (`55`s, `50`s) |
 | `11` | `0x00` | Reserved (`0x00`) |
 | `12` | `0x00`..`0x05` | **Preset Slot** (`0x00` = manual values / live adjust, `0x01`–`0x05` = the active preset) |
-| `13` | `0x00`, `0xa5`, `0xaf` | **Session Action:**<br>• `0x00` = Configure / save preset only<br>• **`0xa5` = Start Session**<br>• **`0xaf` = Stop / Cancel Session** |
+| `13` | `0x00`, `0xa5`, `0xaf` | **Session Action:**<br>• `0x00` = Live manual target/timer update (with `Byte 12 = 0x00`)<br>• **`0xa5` = Start Session**<br>• **`0xaf` = Stop / Cancel Session** |
 | `14` | `0x00` | Reserved (`0x00`) |
 | `15` | `0xcc` | Trailer (`0xcc`) |
 
@@ -193,15 +193,31 @@ Used to adjust target temperatures/timers, save them to a preset slot, start a h
 
 ### 3.4b Save Concentrate Preset Table to Flash (`0x66`, 19 bytes)
 
-Persists all 5 concentrate preset slots (`1..5`) into the Carta's flash memory (whereas `0xcc` is only for live manual scrubbing `slot = 0` and session start/stop `0xa5`/`0xaf` — the official app sends **only** `0x66` when editing presets, never `0xcc` right after it). The Carta automatically converts and stores the complementary unit table (`0x22` ↔ `0x33`).
+Persists all 5 concentrate preset slots (`1..5`) into the Carta's flash memory. The Carta converts and stores the complementary unit table itself (`0x22` ↔ `0x33`), and the new values come back in the preset tables after the next `0xdd` handshake.
+
+> [!IMPORTANT]
+> **Send `0x66` alone** (`btsnoop_hci_261130_203712.log`): when saving a preset, the official app sends **only** `0x66` and **never** a `0xcc` right after it. A trailing `0xcc` interferes with the flash save. `0xcc` is reserved for live manual temperature/timer changes (`Byte 12 = 0x00`, `Byte 13 = 0x00`) and session start/stop (`0xa5` / `0xaf`).
 
 ```text
 66 13 [T1_hi T1_lo S1] [T2_hi T2_lo S2] [T3_hi T3_lo S3] [T4_hi T4_lo S4] [T5_hi T5_lo S5] [Unit] 66
 ```
 
-- `Bytes 2..16`: Five 3-byte entries (`uint16` big-endian temperature + `uint8` duration in seconds) for Slots 1–5.
-- `Byte 17`: Active unit (`0x22` = °C, `0x11` = °F).
-- `Byte 18`: Trailer (`0x66`).
+**Captured Packets (`btsnoop_hci_261118_234246.log`):**
+- Frame 1346: `66 13 00 e3 2f 01 01 37 01 0c 32 01 17 2d 01 28 28 22 66` (`P1=227°C/47s`, `P2=257°C/55s`, `P3=268°C/50s`, `P4=279°C/45s`, `P5=296°C/40s`)
+- Frame 1471: `66 13 00 e3 2f 01 03 39 01 0c 32 01 17 2d 01 28 28 22 66` (`P2=259°C/57s`)
+- Frame 1720: `66 13 00 e1 2d 01 01 37 01 0c 32 01 17 2d 01 28 28 22 66` (`P1=225°C/45s`)
+
+| Byte(s) | Example | Meaning |
+| :--- | :--- | :--- |
+| `0` | `0x66` | Opcode (`0x66`) |
+| `1` | `0x13` | Total length (`19` bytes) |
+| `2..4` | `0x00e1`, `0x2d` | **Preset 1:** Target Temp (`uint16` BE, `225`°C) + Duration (`uint8`, `45`s) |
+| `5..7` | `0x0101`, `0x37` | **Preset 2:** Target Temp (`uint16` BE, `257`°C) + Duration (`uint8`, `55`s) |
+| `8..10` | `0x010c`, `0x32` | **Preset 3:** Target Temp (`uint16` BE, `268`°C) + Duration (`uint8`, `50`s) |
+| `11..13` | `0x0117`, `0x2d` | **Preset 4:** Target Temp (`uint16` BE, `279`°C) + Duration (`uint8`, `45`s) |
+| `14..16` | `0x0128`, `0x28` | **Preset 5:** Target Temp (`uint16` BE, `296`°C) + Duration (`uint8`, `40`s) |
+| `17` | `0x22`, `0x11` | **Temperature Unit:** `0x22` = °C, `0x11` = °F (device auto-converts the opposite table) |
+| `18` | `0x66` | Trailer (`0x66`) |
 
 ---
 
