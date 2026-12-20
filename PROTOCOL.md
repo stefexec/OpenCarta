@@ -1,18 +1,29 @@
 # Focus V Carta Sport — BLE Protocol Reference
 
-Reverse-engineered from `btsnoop_hci_261111_231847.log` (and subsequent charging / no-atomizer captures) against a Focus V Carta Sport (Telink Semiconductor BLE SoC). Verified compatible with **Carta Sport** and **Carta 2**.
+Reverse-engineered from Android HCI snoop logs (`btsnoop_hci_261111_231847.log` plus later charging / no-atomizer / power-off captures) of the official app talking to a Focus V Carta Sport (Telink Semiconductor BLE SoC). Verified compatible with **Carta Sport** and **Carta 2**.
+
+> Device-specific identifiers (MAC address, serial number) in this document are anonymized. Byte values, framing and offsets are unchanged.
+
+## Contents
+
+1. [BLE Device & GATT Profile](#1-ble-device--gatt-profile)
+2. [Packet Framing Format](#2-packet-framing-format)
+3. [App → Carta Commands](#3-app--carta-commands-write-to-handle-0x001f)
+4. [Carta → App Notifications](#4-carta--app-notifications-handle-0x001b)
+5. [Unknown / Uncaptured Bytes](#5-unknown--uncaptured-bytes--unimplemented-features)
+6. [Implementation Notes](#6-implementation-notes)
 
 ---
 
 ## 1. BLE Device & GATT Profile
 
-- **MAC Address:** `a4:c1:38:f6:6d:b7` (OUI `a4:c1:38` — Telink Semiconductor)
-- **Advertised Name:** `Pfeifi McPfeifengesicht` (null-padded in advertisement data)
+- **MAC Address:** `a4:c1:38:xx:xx:xx` (OUI `a4:c1:38` — Telink Semiconductor; useful as a scan hint)
+- **Advertised Name:** user-defined device name (null-padded in advertisement data), e.g. `Pfeifi McPfeifengesicht`; settable via [`0xac`/`0xaf`](#36-rename-device-0xac--0xaf-20-bytes--15-bytes)
 - **Scan Response Manufacturer Data (`0xff`, Company ID `0x0211` Telink Semiconductor):**
-  20-byte payload `{<Model>|<Serial>~<Battery%>^<0x08>}`, e.g. `7b 53 33 42 4c 7c 53 32 36 43 42 31 37 32 33 7e 52 5e 08 7d` (`{S3BL|S26CB1723~` + `0x52` (82%) + `^` + `0x08` + `}`). Broadcasts live battery percentage before pairing/connecting.
+  20-byte payload `{<Model>|<Serial>~<Battery%>^<0x08>}`, e.g. `7b 53 33 42 4c 7c 53 32 36 58 58 30 30 30 30 7e 52 5e 08 7d` (`{S3BL|S26XX0000~` + `0x52` (82%) + `^` + `0x08` + `}`, serial anonymized). Broadcasts live battery percentage before pairing/connecting.
 - **Device Information Service (`0x180a`):**
   - **Model Number (`0x2a24`, Handle `0x0010`):** `S3BL`
-  - **Serial Number (`0x2a25`, Handle `0x0012`):** `S26CB1723`
+  - **Serial Number (`0x2a25`, Handle `0x0012`):** `S26XX0000` (anonymized; same string as in the scan response)
   - **Software Revision (`0x2a28`, Handle `0x0016`):** `PROD-030426`
 
 ### Primary Custom GATT Service (Carta Control & Telemetry)
@@ -54,6 +65,9 @@ All standard command and notification packets (except the `dd 01 ...` high-rate 
 ### 3.1 Handshake / Time Sync (`0xdd`, 12 bytes)
 
 Sent by the app immediately after enabling notifications on `0x001c`. Triggers the Carta to dump its configuration and preset tables (`0xce`, `0x99`, `0xaa`, `0x55`, `0x44`, `0x33`, `0x22`, `0xea`..`0xe6`, `0x82`, `0xd2`).
+
+> [!IMPORTANT]
+> The official app sends **UTC**: the capture file is timestamped 23:18 local time (CET), and 20 s into it the handshake says 22:19. The device clock therefore runs on UTC, and every timestamp the Carta reports back (`0xfc` session records) is UTC as well. Keep sending UTC for compatibility with the official app and convert to local time only for display.
 
 **Captured Packets:**
 - Frame 944 (`20.503s`): `dd 0c 07 ea 0b 0b 16 13 00 00 00 dd` (`2026-11-11 22:19`)
@@ -164,10 +178,16 @@ Used to adjust target temperatures/timers, save them to a preset slot, start a h
 | `7..8` | `0x00b4` | Dry Herb Session Timer (`180` seconds) |
 | `9..10` | `0x0037`, `0x0032` | **Concentrate Session Timer** (`55`s, `50`s) |
 | `11` | `0x00` | Reserved (`0x00`) |
-| `12` | `0x00`..`0x05` | **Preset Slot** (`0x00` while scrubbing/previewing, `0x01`–`0x05` to apply/save to preset) |
+| `12` | `0x00`..`0x05` | **Preset Slot** (`0x00` = manual values / live adjust, `0x01`–`0x05` = the active preset) |
 | `13` | `0x00`, `0xa5`, `0xaf` | **Session Action:**<br>• `0x00` = Configure / save preset only<br>• **`0xa5` = Start Session**<br>• **`0xaf` = Stop / Cancel Session** |
 | `14` | `0x00` | Reserved (`0x00`) |
 | `15` | `0xcc` | Trailer (`0xcc`) |
+
+**Live temperature control (verified on-device with OpenCarta's Curve Studio):**
+- `Slot = 0x00`, `Action = 0xa5` starts a session with exactly the temperature/timer in the packet (no preset involved).
+- `Slot = 0x00`, `Action = 0x00` **during a running session** changes the target temperature on the fly; the Carta follows it (used for cooling-banger / ramp curves). The timer bytes should repeat the session duration.
+- `Slot = 0x00`, `Action = 0xaf` stops such a session.
+- Captured official-app sessions used `Slot = active preset` together with that preset's own values; OpenCarta does the same when no manual change was made and uses `Slot = 0x00` otherwise.
 
 ---
 
@@ -243,6 +263,11 @@ When reconnecting after a session, the app fetches and clears any un-synced sess
 3. **Acknowledge / Clear Synced Record (`0xfd`, 7 bytes, Frame 9283):**
    `fd 07 00 10 00 10 fd`
 
+> [!NOTE]
+> The record timestamp (bytes 7..12) comes from the device clock, which the handshake (`0xdd`) sets to **UTC**. Convert to local time before displaying or grouping by day. Whether it marks the start or the end of the session is not confirmed yet (minute resolution only). A session watched live by the app also appears as a record, so match records against live sessions instead of adding both.
+>
+> OpenCarta deliberately **never sends `0xfd`**, so the device log stays intact for the official app.
+
 ---
 
 ## 4. Carta → App Notifications (Handle `0x001b`)
@@ -277,6 +302,9 @@ When reconnecting after a session, the app fetches and clears any un-synced sess
 - **`0x55`, `0x44`, `0x33`, `0x22` (18 bytes each — Preset Tables):** 5 presets × 3 bytes (`uint16` temp + `uint8` seconds) for Herb °F (`0x55`), Herb °C (`0x44`), Concentrate °F (`0x33`), and Concentrate °C (`0x22`).
 - **`0xea`–`0xe6` (20 bytes each — LED Preset Tables):** Stored LED profiles for Slots 1–5 (`0xea` = Slot 1 .. `0xe6` = Slot 5).
 - **`0xd2` (7 bytes — LED & Sleep Timeouts):** `d2 07 [LED_Timeout_Sec_u16] [Sleep_Timeout_Sec_u16] d2`.
+- **`0xdd 0x01` (20 bytes — High-rate Session Telemetry):** Sent at ~4 Hz during heating (`dd 01 00 ...` while heating up; `dd 01 01 ...` once target temperature is reached). It does **not** follow the standard framing: byte 1 is `0x01`, not a length byte.
+- **`0xce` (7 bytes):** Device/hardware version or state marker (`ce 07 02 55 01 eb ce`, `ce 07 02 55 01 ea ce`, `ce 07 02 55 01 e9 ce`), see [§5](#5-unknown--uncaptured-bytes--unimplemented-features).
+- **`0x82` (8 bytes):** `82 08 00 00 00 00 00 82`, see [§5](#5-unknown--uncaptured-bytes--unimplemented-features).
 
 ---
 
@@ -290,8 +318,19 @@ When reconnecting after a session, the app fetches and clears any un-synced sess
 | **`0x99` Byte 4 (high nibble)** | `0x11` vs `0x01` | Low nibble is active preset (`1`–`5`, `0` = manual). High nibble (`0x10`) appears on initial standby/handshake and clears on interaction. |
 | **Dry Herb Mode** | `0x44`/`0x55` tables, `0x99` Bytes `8..9` & `14` | Herb preset tables and target temp/timer bytes are parsed and preserved in `0xcc`, but no live Dry Herb session or mode-switch capture has been taken yet. |
 | **`0xfc` Byte 6 (Sync Flags)** | `0x61` | Only captured on a completed Concentrate °C session; other values (cancelled early, Dry Herb, °F) are unconfirmed. |
-| **Scan Response Byte 18** | `0x08` | Byte after `^` in `{S3BL|S26CB1723~<Bat>^<0x08>}` — likely device state flags in advertising data. |
+| **Scan Response Byte 18** | `0x08` | Byte after `^` in `{<Model>|<Serial>~<Bat>^<0x08>}` — likely device state flags in advertising data. |
 | **Counter Reset / Telink OTA** | `0x2b12` (OTA char) | Dab counter reset / factory reset (if supported) and Telink OTA firmware flashing are not captured or implemented. |
-- **`0xce` (7 bytes):** Device/hardware version or state marker (`ce 07 02 55 01 ea ce` / `ce 07 02 55 01 e9 ce`).
-- **`0x82` (8 bytes):** `82 08 00 00 00 00 00 82`.
-- **`0xdd 0x01` (20 bytes — High-rate Session Telemetry):** Sent at ~4 Hz during heating (`dd 01 00 ...` while heating up; `dd 01 01 ...` once target temperature is reached).
+
+---
+
+## 6. Implementation Notes
+
+Practical lessons from building OpenCarta (Android + Web Bluetooth):
+
+- **One GATT operation at a time.** Android (and Web Bluetooth) reject a write while a read or another write is in flight (`ERROR_GATT_WRITE_REQUEST_BUSY` / "GATT operation already in progress"). Queue all writes and pace them (~60 ms after the write callback works well); retry busy writes instead of dropping them.
+- **Connection order:** discover services → enable notifications (CCCD `01 00`) → optional DIS reads (`0x2a24`, `0x2a25`, `0x2a28`) → `0xdd` UTC handshake → everything else. Writes issued before the handshake should wait in the queue.
+- **Multi-part commands** (`0xac` + `0xaf` rename, `0x11` + `0xe0..0xe4` LED config) are sent ~150–180 ms apart by OpenCarta, which the Carta handles reliably.
+- **Rename** takes at most 29 **bytes** of UTF-8, so truncate by bytes on a character boundary, not by character count.
+- **`0x99` is the source of truth** for unit, active preset, targets, battery and settings; it arrives every ~530 ms, so UI state can be reconciled from it after any command.
+- **Safety:** refuse to start a session when `0x99` byte 2 bit `0x40` (atomizer attached) is clear, and clamp targets to the device range (concentrate ≈ 150–340 °C / 300–650 °F).
+- **History sync:** query the newest ~30 records with `0xfa` once per connection; the first `0xaa` counter is used as the record total.
