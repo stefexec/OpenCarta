@@ -1,0 +1,6 @@
+- Synced device sessions now show in local time (device clock is UTC) and are no longer counted twice next to live sessions; existing history is fixed automatically
+- Offline history sync now also runs after a reconnect, not only on app start
+- BLE connection survives dark-mode/language/split-screen changes
+- Busy BLE writes are retried instead of stalling the queue; handshake always goes first
+- Manual temp sessions start with slot 0 (like curves)
+- Unicode-safe device rename
