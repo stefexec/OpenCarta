@@ -599,15 +599,28 @@
       setControlsEnabled(false);
     }
 
-    async function writePacket(bytes, label = '') {
-      if (!writeChar) return;
+    // Web Bluetooth rejects overlapping GATT operations ("GATT operation already in progress"),
+    // e.g. when the curve runner and a slider fire at the same time. Chain all writes and pace
+    // them like the Android app does.
+    let writeChain = Promise.resolve();
+    function writePacket(bytes, label = '') {
       const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      logMsg('TX', `${toHex(arr)}${label ? '  // ' + label : ''}`);
-      if (writeChar.writeValueWithoutResponse) {
-        await writeChar.writeValueWithoutResponse(arr);
-      } else {
-        await writeChar.writeValue(arr);
-      }
+      const job = writeChain.then(async () => {
+        if (!writeChar) return;
+        logMsg('TX', `${toHex(arr)}${label ? '  // ' + label : ''}`);
+        try {
+          if (writeChar.writeValueWithoutResponse) {
+            await writeChar.writeValueWithoutResponse(arr);
+          } else {
+            await writeChar.writeValue(arr);
+          }
+        } catch (err) {
+          logMsg('INFO', `Write failed for ${label || toHex(arr)}: ${err.message || err}`);
+        }
+        await new Promise(r => setTimeout(r, 60));
+      });
+      writeChain = job;
+      return job;
     }
 
     async function sendTimeSync() {
@@ -779,7 +792,7 @@
     }
 
     async function powerOffDevice() {
-      if (!confirm('Power off the Carta V Sport?')) return;
+      if (!confirm('Power off the Carta?')) return;
       await send11Command(0xaf);
     }
 
@@ -823,7 +836,14 @@
       const waxTemp  = Number(document.getElementById('waxTempInput').value) || state.waxTemp;
       const herbTime = Number(document.getElementById('herbTimerInput').value) || state.herbTimer;
       const waxTime  = Number(document.getElementById('waxTimerInput').value) || state.waxTimer;
-      const slot = targetPresetSlot !== null ? targetPresetSlot : state.heatPreset;
+      let slot = targetPresetSlot !== null ? targetPresetSlot : state.heatPreset;
+      if (targetPresetSlot === null && actionByte !== 0x00) {
+        // Values differ from the active preset (manual scrub)? Start/stop with slot 0, like
+        // the curve runner, so the device uses exactly these values.
+        const tbl = state.unit === 0x11 ? state.presetsF : state.presetsC;
+        const p = tbl[state.heatPreset];
+        if (!p || p.temp !== waxTemp || p.time !== waxTime) slot = 0x00;
+      }
 
       const pkt = new Uint8Array([
         0xcc, 0x10,
@@ -856,8 +876,23 @@
       await writePacket(pkt, `Set Timeouts (LED=${ledMin}m, Sleep=${sleepMin}m)`);
     }
 
+    // Cut to max 29 UTF-8 bytes without splitting umlauts / emoji in half
+    function truncateUtf8(str, maxBytes = 29) {
+      const enc = new TextEncoder();
+      let out = '';
+      let bytes = 0;
+      for (const ch of str) {
+        const len = enc.encode(ch).length;
+        if (bytes + len > maxBytes) break;
+        out += ch;
+        bytes += len;
+      }
+      return out;
+    }
+
     async function sendRename() {
-      const name = document.getElementById('renameInput').value.trim();
+      const name = truncateUtf8(document.getElementById('renameInput').value.trim());
+      if (!name) return;
       const enc = new TextEncoder().encode(name);
       const p1 = new Uint8Array(20);
       p1[0] = 0xac;
